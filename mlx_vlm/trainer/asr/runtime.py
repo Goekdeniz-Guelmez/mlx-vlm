@@ -1,4 +1,4 @@
-"""Speech recognition training over the shared engine.
+"""Speech training over the shared engine (recognition here, synthesis in tts).
 
 Models carry the interface ``asr.models.normalize_model`` attaches:
 ``prepare_example(audio, text, language)``, ``forward_logits(**inputs)`` and
@@ -21,7 +21,7 @@ from mlx_vlm.trainer.common.utils import (
     save_trainable_weights,
 )
 from mlx_vlm.trainer.datasets.loading import CacheDataset
-from mlx_vlm.trainer.losses.cross_entropy import cross_entropy
+from mlx_vlm.trainer.losses.cross_entropy import codebook_cross_entropy
 from mlx_vlm.trainer.losses.ctc import ctc_loss
 from mlx_vlm.trainer.vlm.cross_entropy.runtime import _logits_from_output
 
@@ -98,14 +98,30 @@ def iterate_examples(dataset, train=False, seed=None, *, batch_size: int):
 
 
 def sft_objective(model, example):
-    """Next-token cross-entropy; prompts and audio placeholders are never targets."""
+    """Next-token cross-entropy; prompts and audio placeholders are never targets.
+
+    ``forward_logits`` sees the whole sequence and its logits at t score token
+    t + 1. Tokens may be frames of K codebooks (ids [T, K], logits
+    [1, T, K, V] or one [1, T, V_k] per codebook). A model that aligns its own
+    targets, such as masked prediction, returns ``(logits, labels)``.
+    """
     ids = example["input_ids"][None]
     inputs = {
         k: v for k, v in example.items() if k not in ("input_ids", "completion_mask")
     }
-    logits = _logits_from_output(model.forward_logits(input_ids=ids[:, :-1], **inputs))
-    mask = example["completion_mask"][None, 1:]
-    return cross_entropy(logits.astype(mx.float32), ids[:, 1:], mask)
+    output = model.forward_logits(input_ids=ids, **inputs)
+    if isinstance(output, tuple):
+        logits, labels = output
+    else:
+        mask = example["completion_mask"][None].astype(mx.bool_)
+        mask = mask.reshape(mask.shape + (1,) * (ids.ndim - mask.ndim))
+        labels = mx.where(mask, ids, -100)[:, 1:]
+        logits = [head[:, :-1] for head in output] if isinstance(output, list) else (
+            _logits_from_output(output)[:, :-1]
+        )
+    if isinstance(logits, list):
+        return codebook_cross_entropy([h.astype(mx.float32) for h in logits], labels)
+    return codebook_cross_entropy(logits.astype(mx.float32), labels)
 
 
 def ctc_objective(model, example):
@@ -135,12 +151,16 @@ def per_example(loss):
     return batched
 
 
-def make_task(model, args, processing_class=None, dataset_config=None):
+OBJECTIVES = {"sft": sft_objective, "ctc": ctc_objective}
+
+
+def make_task(
+    model, args, processing_class=None, dataset_config=None, objectives=OBJECTIVES
+):
     """Bind the model's own preprocessing to the objective it trains with."""
     language = getattr(dataset_config, "language", None) or "en"
-    loss = ctc_objective if model.training_objective == "ctc" else sft_objective
     return TrainingTask(
-        loss=per_example(loss),
+        loss=per_example(objectives[model.training_objective]),
         batches=partial(iterate_examples, batch_size=args.batch_size),
         prepare_dataset=lambda rows: CacheDataset(
             ASRDataset(rows, model, language), max_size=args.cache_size, process=False

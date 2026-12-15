@@ -639,39 +639,47 @@ FAMILIES = {
 }
 
 
-def _family(model):
+def _family(model, families):
     """Find the family of the model class or its nearest base class."""
     for cls in type(model).__mro__:
         parts = cls.__module__.split(".")
         if "models" in parts[:-1]:
-            family = FAMILIES.get(parts[parts.index("models") + 1])
+            family = families.get(parts[parts.index("models") + 1])
             if family is not None:
                 return family
     return None
 
 
-def normalize_model(model):
+def normalize_model(model, families=None):
     """Return the trainable module with the training interface attached.
 
-    Inference facades are unwrapped to the module that owns the parameters.
+    Inference facades are unwrapped to the module that owns the parameters,
+    or to the part a family trains (its ``core``). A family given as a string
+    cannot be trained, and the string says why.
     """
+    families = FAMILIES if families is None else families
     for core in ("_model", "_asr"):
         if not isinstance(model, nn.Module) and hasattr(model, core):
             model = getattr(model, core)
     if getattr(model, "training_objective", None) is not None:
         return model
-    family = _family(model)
+    family = _family(model, families)
+    name = f"{type(model).__module__}.{type(model).__name__}"
+    if isinstance(family, str):
+        raise ValueError(f"{name} cannot be trained here: {family}")
     objective = getattr(family, "objective", None)
     if callable(objective):
         objective = objective(model)
     if objective is None:
+        supported = sorted(k for k, v in families.items() if not isinstance(v, str))
         raise ValueError(
-            f"{type(model).__module__}.{type(model).__name__} has no training "
-            f"normalization. Supported families: {', '.join(sorted(FAMILIES))}."
+            f"{name} has no training normalization. "
+            f"Supported families: {', '.join(supported)}."
         )
-    model.training_objective = objective
-    model.prepare_example = partial(family.prepare_example, model)
-    model.forward_logits = partial(family.forward_logits, model)
+    trained = family.core(model) if hasattr(family, "core") else model
+    trained.training_objective = objective
+    trained.prepare_example = partial(family.prepare_example, model)
+    trained.forward_logits = partial(family.forward_logits, model)
     if objective == "ctc":
-        model.blank_id = family.blank_id(model)
-    return model
+        trained.blank_id = family.blank_id(model)
+    return trained
