@@ -8,7 +8,7 @@ python -m pip install -e '.[train]'
 
 The CLI is `python -m mlx_vlm.train` (or the installed `mlx_vlm.train`
 command). It uses the same `Trainer`, argument dataclasses, preprocessing,
-callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, and GRPO are supported.
+callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, GRPO, and PPO are supported.
 
 ## Notebook and Python API
 
@@ -103,7 +103,7 @@ python -m mlx_vlm.train \
 `--mtp-model` must contain floating-point native MTP weights. The base can be
 quantized; optional training-time base quantization leaves the MTP head in
 floating point. Select the algorithm with `--algorithm sft`, `dpo`, `orpo`,
-or `grpo`.
+`grpo`, or `ppo`.
 
 In Python, attach a fresh, unbound head **after** preparing the base model:
 
@@ -455,22 +455,69 @@ be passed through `dataset_config`, for example
 python -m mlx_vlm.train --task asr --model mlx-community/whisper-tiny-asr-fp16 --data speech
 ```
 
-Hugging Face datasets with an `Audio` column work too; each model's loader
-resamples the files:
+Use `--data` for Hub repositories with JSONL splits and relative audio paths.
+This example uses the model's own audio loader and resampler.
 
 ```bash
 python -m mlx_vlm.train --task asr --model mlx-community/parakeet-tdt_ctc-110m \
-  --dataset Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo
+  --data Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo
 ```
+
+For Hugging Face datasets with an `Audio` column, use `--dataset`. Some
+dataset builders require PyTorch and TorchCodec to create that column.
+Split Whisper and Qwen2-Audio recordings into clips of at most 30 seconds
+and give each clip its corresponding transcript.
 
 The model picks its objective. Decoders (Whisper, Qwen3-ASR, Voxtral, Canary,
 Granite Speech and others) use next-token cross-entropy on transcript tokens
-only; frame classifiers (Parakeet CTC, MMS, SenseVoice, Granite Speech 5 CTC)
-use CTC. Each utterance runs alone, so audio is never padded. In Python, pass
-the loaded model with `Trainer(model, args, task="asr", ...)`; no processor is
+only. Frame classifiers (Parakeet CTC, MMS, SenseVoice, Granite Speech 5 CTC)
+use CTC. Empty CTC transcripts supervise blank frames. Each utterance runs
+separately, with only the padding required by its model. Frozen BatchNorm
+layers keep their running statistics during adapter training.
+
+With `--compile`, Qwen3-ASR runs a frozen audio encoder before the compiled
+decoder training step. When the audio encoder is trainable, Qwen3-ASR
+compiles just the loss so the encoder can read sequence lengths on the host.
+Fun-ASR-Nano, GLM-ASR, MOSS and VibeVoice-ASR also compile just the loss.
+Gradients still flow through all trainable layers.
+
+For Python adapter training, use `model = prepare_model_for_training(load(model_id))` with
+`load` from `mlx_audio.stt`. Pass the returned module to
+`Trainer(model, args, task="asr", ...)`. No processor is
 needed, and `dataset_config={"language": "de"}` sets the default language.
 A model of another family can define `training_objective`, `prepare_example`
 and `forward_logits` itself (see `mlx_vlm/trainer/asr/models.py`).
+
+## Speech synthesis (TTS)
+
+`--task tts` trains mlx-audio text-to-speech models on the same rows as ASR:
+each utterance's audio and text, from JSONL or an `Audio` column:
+
+```bash
+python -m mlx_vlm.train --task tts --model mlx-community/csm-1b \
+  --dataset Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo
+```
+
+Each model encodes the audio with its own codec and builds the prompt the way
+its voice cloning does, so an example is exactly what the model generates.
+The model picks its objective:
+
+- `sft`: next-token cross-entropy on audio tokens only. This covers codec
+  language models (Orpheus, Spark, Chatterbox, rumik-oss, OuteTTS), depth
+  decoders that score each frame's codebooks (Sesame CSM, Qwen3-TTS, Fish
+  Speech and others), delay-pattern models (Dia, Higgs Audio, MOSS-TTS) and
+  masked prediction (OmniVoice).
+- `flow`: velocity regression on the codec's continuous latents, plus a
+  cross-entropy for stop or control tokens where the model has them
+  (LongCat-AudioDiT, VoxCPM, Ming, VibeVoice, Echo-TTS and others).
+
+Adapters go on the part that generates speech; codecs and text encoders stay
+frozen. Training uses the utterance's own text and voice, without a separate
+speaker reference. Models that cannot be trained from audio and text alone,
+such as Kokoro, which needs phoneme alignments, are rejected with the reason.
+A new family is one class in `mlx_vlm/trainer/tts/models.py`
+(`objective`, `prepare_example`, `forward_logits`); a model can also define
+`training_objective`, `prepare_example` and `forward_logits` itself.
 
 ## Saving and continuing training
 
@@ -627,6 +674,34 @@ Custom callbacks can be defined in `--reward-functions-file rewards.py`, selecte
 with `--reward-functions first_reward,second_reward`, and weighted with
 `--reward-weights '[0.8, 0.2]'`. The CLI loads a separate base reference when
 `--beta` is positive; override it with `--reference-model` if needed.
+
+### Online PPO
+
+`algorithm="ppo"` (or `PPOTrainingArgs`) uses the GRPO dataset and reward
+callbacks. It records each generated token's log-probability under the sampler.
+Replay applies the same media mask, top-p, min-p, top-k and temperature settings
+to the updated policy before computing the clipped probability ratio.
+Use a positive temperature and allow multiple candidates for a policy gradient.
+
+Each buffer holds up to `gradient_accumulation_steps` rollouts. The trainer
+makes `ppo_epochs` passes (default 2) over the buffer, with one optimizer update
+per pass, including for a short buffer at the end of a dataset epoch.
+`--epochs` counts dataset passes. `--iters` counts microbatches including
+replays and can stop partway through a buffer. Completion counts include replays.
+
+There is no value head. With the default `group_size=1`, rewards are whitened
+across each rank's batch (`batch_size` defaults to 4 and needs at least two
+prompts per rank); `group_size>1` keeps GRPO's per-prompt baseline. Defaults
+otherwise follow PPO: `epsilon=0.2` and token-mean `grpo_loss_type="bnpo"`.
+`beta>0` adds the same KL penalty against a frozen reference model.
+
+```sh
+python -m mlx_vlm.train \
+  --algorithm ppo --model mlx-community/Qwen3.5-2B-4bit \
+  --data ./vision_grpo_data --batch-size 4 --ppo-epochs 2 \
+  --max-completion-length 128 --max-seq-length 4096 \
+  --reward-functions accuracy_reward --output-path adapters/ppo
+```
 
 ### Quantization-aware full training
 
