@@ -646,9 +646,14 @@ with `--reward-functions first_reward,second_reward`, and weighted with
 
 ### Tool use (agentic GRPO)
 
-[Web-search GRPO notebook](../examples/training/grpo_tool_use_web_search.ipynb)
-trains `mlx-community/Qwen3.5-2B-4bit` to call a `web_search` tool before
-answering open-domain questions from `google-research-datasets/nq_open`.
+Two notebooks train the small `mlx-community/Qwen3.5-0.8B-4bit` to use tools:
+
+- [Calculator notebook](../examples/training/grpo_tool_use_calculator.ipynb):
+  the simplest case. One hand-written tool schema, a safe `calculator`
+  function and generated arithmetic questions; it runs offline.
+- [Web-search notebook](../examples/training/grpo_tool_use_web_search.ipynb):
+  a `web_search` tool over a live search API, several tool rounds per episode,
+  and open-domain questions from `google-research-datasets/nq_open`.
 
 Give the trainer the tools the way a chat request does, as OpenAI-style JSON
 schemas, plus the Python functions that run them. Like reward functions, tool
@@ -707,7 +712,7 @@ On the CLI, put the functions in a Python file:
 
 ```sh
 python -m mlx_vlm.train \
-  --algorithm grpo --model mlx-community/Qwen3.5-2B-4bit --data ./qa \
+  --algorithm grpo --model mlx-community/Qwen3.5-0.8B-4bit --data ./qa \
   --tool-functions-file tools.py --tool-functions web_search \
   --reward-functions-file rewards.py --reward-functions correct,used_search \
   --max-tool-turns 3 --max-completion-length 1024 --max-seq-length 4096

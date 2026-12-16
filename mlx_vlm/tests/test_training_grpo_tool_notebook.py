@@ -1,4 +1,4 @@
-"""Execute the web-search tool-use GRPO notebook with a tiny model and mocks."""
+"""Execute the tool-use GRPO notebooks with a tiny model and mocks."""
 
 import ast
 import json
@@ -16,24 +16,29 @@ from mlx.utils import tree_flatten
 
 from mlx_vlm.tests.test_training_notebooks import NotebookVLM
 
-NOTEBOOK = (
-    Path(__file__).resolve().parents[2]
-    / "examples/training/grpo_tool_use_web_search.ipynb"
-)
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples/training"
+NOTEBOOK = EXAMPLES / "grpo_tool_use_web_search.ipynb"
+CALCULATOR_NOTEBOOK = EXAMPLES / "grpo_tool_use_calculator.ipynb"
 EOS, CALL, RIGHT, WRONG, RESULT = 2, 3, 4, 5, 6
-CALL_TEXT = (
-    "<tool_call>\n<function=web_search>\n<parameter=query>\n"
-    "first nobel prize physics\n</parameter>\n</function>\n</tool_call>"
-)
 
 
-def code_cells():
-    cells = json.loads(NOTEBOOK.read_text())["cells"]
+def qwen_call(name, parameter, value):
+    return (
+        f"<tool_call>\n<function={name}>\n<parameter={parameter}>\n"
+        f"{value}\n</parameter>\n</function>\n</tool_call>"
+    )
+
+
+CALL_TEXT = qwen_call("web_search", "query", "first nobel prize physics")
+
+
+def code_cells(notebook=NOTEBOOK):
+    cells = json.loads(notebook.read_text())["cells"]
     return ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
 
 
-def cell_with(marker):
-    return next(source for source in code_cells() if marker in source)
+def cell_with(marker, notebook=NOTEBOOK):
+    return next(source for source in code_cells(notebook) if marker in source)
 
 
 class SearchTokenizer:
@@ -42,6 +47,11 @@ class SearchTokenizer:
     pad_token_id = 0
     eos_token_id = EOS
     chat_template = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
+    words = {
+        CALL: CALL_TEXT,
+        RIGHT: "<answer>Wilhelm Röntgen</answer>",
+        WRONG: "Albert Einstein, I think.",
+    }
 
     def __init__(self):
         self.results = []
@@ -51,12 +61,7 @@ class SearchTokenizer:
         return [RESULT]
 
     def decode(self, tokens):
-        words = {
-            EOS: "<|im_end|>",
-            CALL: CALL_TEXT,
-            RIGHT: "<answer>Wilhelm Röntgen</answer>",
-            WRONG: "Albert Einstein, I think.",
-        }
+        words = {EOS: "<|im_end|>", **self.words}
         return "".join(words.get(token, "") for token in tokens)
 
     def apply_chat_template(self, messages, tokenize=False, **kwargs):
@@ -64,11 +69,19 @@ class SearchTokenizer:
         for message in messages:
             content = message.get("content") or ""
             if message.get("tool_calls"):
-                content += CALL_TEXT
+                content += self.words[CALL]
             text += f"<|im_start|>{message['role']}\n{content}<|im_end|>\n"
         if kwargs.get("add_generation_prompt"):
             text += "<|im_start|>assistant\n"
         return text
+
+
+class CalculatorTokenizer(SearchTokenizer):
+    words = {
+        CALL: qwen_call("calculator", "expression", "4827 × 391 + 17"),
+        RIGHT: "<answer>1887374</answer>",
+        WRONG: "<answer>1887000</answer>",
+    }
 
 
 class Response:
@@ -131,14 +144,17 @@ def test_notebook_trains_with_live_tool_calls_evaluates_and_saves(tmp_path):
         }
     )
     validation = Dataset.from_dict(
-        {"question": ["who won the first physics nobel"] * 3, "answer": [["Röntgen"]] * 3}
+        {
+            "question": ["who won the first physics nobel"] * 3,
+            "answer": [["Röntgen"]] * 3,
+        }
     )
     namespace = {"__name__": "__notebook__"}
     queries, prompts, turns = [], [], []
     tokenizer = SearchTokenizer()
 
     def load(path):
-        assert path == "mlx-community/Qwen3.5-2B-4bit"
+        assert path == "mlx-community/Qwen3.5-0.8B-4bit"
         mx.random.seed(0)
         return NotebookVLM(), tokenizer
 
@@ -253,7 +269,9 @@ def test_notebook_trains_with_live_tool_calls_evaluates_and_saves(tmp_path):
         "system": namespace["SYSTEM_PROMPT"],
         "answer": ["Wilhelm Röntgen", "Wilhelm Conrad Röntgen"],
     }
-    assert prompts and all(m[0]["content"] == namespace["SYSTEM_PROMPT"] for m in prompts)
+    assert prompts and all(
+        m[0]["content"] == namespace["SYSTEM_PROMPT"] for m in prompts
+    )
     # Tool results were appended as unsampled tokens after the call turn.
     assert [1, 7, CALL, EOS, RESULT] in turns
     assert any("Wilhelm Röntgen" in text for text in tokenizer.results)
@@ -279,3 +297,137 @@ def test_notebook_trains_with_live_tool_calls_evaluates_and_saves(tmp_path):
     assert config["chat_template_kwargs"] == {"enable_thinking": False}
     assert config["search_backend"] == "wikipedia"
     assert config["reward_weights"] == [1.0, 0.2, 0.1]
+
+
+def test_calculator_tool_is_safe_and_rewards_score_final_numbers():
+    import operator
+
+    namespace = {"ast": ast, "operator": operator, "json": json}
+    source = cell_with("OPERATORS = {", CALCULATOR_NOTEBOOK)
+    exec(source.split("TOOL_FUNCS =")[0], namespace)
+    calculator = namespace["calculator"]
+    assert calculator("4827 × 391 + 17") == "1887374"
+    assert calculator("2^10") == "1024" and calculator("7 / 2") == "3.5"
+    assert calculator("1,000 + 1") == "1001"
+    for unsafe in ("__import__('os')", "a + 1", "True + 1", "2 ** 1000", "", "1" * 201):
+        with pytest.raises(ValueError):
+            calculator(unsafe)
+    with pytest.raises(ZeroDivisionError):
+        calculator("1 / 0")
+    rewards = {"re": re}
+    exec(cell_with("def correct_reward(", CALCULATOR_NOTEBOOK), rewards)
+    correct = rewards["correct_reward"]
+    assert correct(
+        completions=[
+            "<answer>1,887,374</answer>",
+            " <answer> 1887374 </answer>",
+            "<answer>1887374</answer><answer>1</answer>",
+            "<answer>about 1887374</answer>",
+            "1887374",
+        ],
+        answer=["1887374"] * 5,
+    ) == [1, 1, 0, 0, 0]
+    assert rewards["format_reward"](
+        completions=["<answer>-12</answer>", "So <answer>12</answer>"]
+    ) == [1, 0]
+
+
+def test_calculator_notebook_trains_with_tool_calls_and_saves(tmp_path):
+    namespace = {"__name__": "__notebook__"}
+    tokenizer, prompts, turns = CalculatorTokenizer(), [], []
+
+    def load(path):
+        assert path == "mlx-community/Qwen3.5-0.8B-4bit"
+        mx.random.seed(0)
+        return NotebookVLM(), tokenizer
+
+    def template(processor, config, messages, **kwargs):
+        assert [m["role"] for m in messages] == ["system", "user"]
+        assert kwargs["tools"] == namespace["TOOLS"]
+        assert kwargs["enable_thinking"] is False
+        prompts.append(messages[1]["content"])
+        return "prompt"
+
+    def prepare(**kwargs):
+        return {"input_ids": mx.array([[1, 7]])}
+
+    script = [[CALL, EOS], [RIGHT, EOS], [WRONG, EOS]]
+
+    def generate(ids, model, pixels, mask, **kwargs):
+        turns.append(ids[0].tolist())
+        yield from ((token, None) for token in script[(len(turns) - 1) % 3])
+
+    with (
+        patch("mlx_vlm.load", side_effect=load),
+        patch(
+            "mlx_vlm.trainer.vlm.cross_entropy.dataset._load_vlm_helpers",
+            return_value=({}, template, prepare, None),
+        ),
+        patch.object(
+            import_module("mlx_vlm.generate"), "generate_step", side_effect=generate
+        ),
+    ):
+        for index, source in enumerate(code_cells(CALCULATOR_NOTEBOOK)):
+            ast.parse(source)
+            exec(compile(source, f"calculator:cell:{index}", "exec"), namespace)
+            if "MODEL_ID =" in source:
+                namespace.update(
+                    NUM_TRAIN=4, NUM_EVAL=2, NUM_TEST=2, OUTPUT_DIR=tmp_path / "out"
+                )
+                namespace["args"] = replace(
+                    namespace["args"],
+                    iters=2,
+                    group_size=2,
+                    max_seq_length=16,
+                    max_completion_length=8,
+                    gradient_accumulation_steps=1,
+                    grad_checkpoint=False,
+                    val_batches=-1,
+                    steps_per_report=1,
+                    steps_per_eval=2,
+                    steps_per_save=2,
+                    adapter_file=str(tmp_path / "out/weights.safetensors"),
+                )
+            elif "def make_split(" in source:
+                splits = [
+                    namespace[name] for name in ("train_list", "eval_list", "test_list")
+                ]
+                questions = [row["prompt"] for rows in splits for row in rows]
+                assert len(set(questions)) == len(questions) == 8
+                fixed = {"prompt": "What is 4827 × 391 + 17?", "answer": "1887374"}
+                for name in ("train_rows", "eval_rows", "test_rows"):
+                    rows = namespace[name]
+                    namespace[name] = rows.map(lambda row: fixed)
+            elif "model = prepare_model_for_training(" in source:
+                before = [
+                    mx.array(value)
+                    for _, value in tree_flatten(
+                        namespace["model"].trainable_parameters()
+                    )
+                ]
+
+    assert prompts and set(prompts) == {"What is 4827 × 391 + 17?"}
+    # The calculator result was shown to the model between its turns.
+    assert [1, 7, CALL, EOS, RESULT] in turns
+    assert any("1887374" in text for text in tokenizer.results)
+    metrics = namespace["metrics"]
+    assert mx.isfinite(mx.array(metrics["train_loss"])).item()
+    assert 0 < metrics["train_tool_calls_mean"] <= 1
+    assert metrics["train_tool_error_ratio"] == 0
+    for report in (namespace["baseline"], namespace["validation"]):
+        assert 0 < report["val_reward_0_correct_reward"] < 1
+    assert namespace["test_metrics"]["val_num_completions"] == 4
+    assert any(
+        not mx.array_equal(old, new).item()
+        for old, (_, new) in zip(
+            before, tree_flatten(namespace["model"].trainable_parameters())
+        )
+    )
+    output = tmp_path / "out"
+    assert (output / "weights.safetensors").is_file()
+    assert json.loads((output / "tools.json").read_text()) == namespace["TOOLS"]
+    assert json.loads((output / "run_config.json").read_text())["reward_weights"] == [
+        1.0,
+        0.2,
+        0.1,
+    ]
